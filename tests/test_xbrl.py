@@ -130,3 +130,14 @@ def test_conflicting_report_date_rejects_facts():
 def test_no_instance_logs_missing_figures(caplog):
     assert all(value is None for value in extract_xbrl_data(None, END).values())
     assert 'revenue' in caplog.text
+
+
+@pytest.mark.parametrize('year', [2023, 2024])
+def test_calendar_year_profit_loss_fallback_and_identical_duplicates(year):
+    start, end = f'{year}-01-01', f'{year}-12-31'
+    facts = (context('annual', start, end)
+             + context('q4', f'{year}-10-01', end)
+             + fact('NetIncomeLoss', 100, 'q4')
+             + fact('ProfitLoss', 500, 'annual') * 2)
+    result = extract_xbrl_data(parse(facts, include_period=False), end)
+    assert result['net_income'] == {'tag': 'us-gaap:ProfitLoss', 'value': 500, 'end_date': end}

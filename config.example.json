@@ -1,0 +1,26 @@
+{
+  "edgar_crawler": {
+    "user_agent": "Your Name your.email@example.com",
+    "cik_tickers": ["AAPL"],
+    "start_year": 2024,
+    "end_year": 2024,
+    "quarters": [1, 2, 3, 4],
+    "filing_types": ["10-K"],
+    "indices_folder": "INDICES",
+    "raw_filings_folder": "RAW_FILINGS",
+    "filings_metadata_file": "FILINGS_METADATA.csv",
+    "skip_present_indices": false
+  },
+  "extract_items": {
+    "raw_filings_folder": "RAW_FILINGS",
+    "filings_metadata_file": "FILINGS_METADATA.csv",
+    "extracted_filings_folder": "EXTRACTED_FILINGS",
+    "items_to_extract": ["1", "1A", "7"],
+    "remove_tables": true,
+    "skip_extracted_filings": true
+  },
+  "mongodb": {
+    "uri": "mongodb://localhost:27017/",
+    "database": "sec_filings_example"
+  }
+}

@@ -309,3 +309,24 @@ def test_single_chunk_warns_only_for_short_section_and_stays_complete(run_pipeli
     assert warnings == [
         f'TEST accession {r.filing.accession_no} item_7 has only one chunk and may refer to another document'
     ]
+
+
+def test_exact_token_limit_preserves_unicode_and_whitespace_without_extra_chunk():
+    text = '\n' + 'café\t' * 253 + '東京  \n'
+    assert list(pipeline.chunk_text(text, Tokenizer(), 254, 32)) == [text]
+
+
+def test_filing_year_range_includes_both_endpoints_only(run_pipeline):
+    r = run_pipeline
+    r.company.get_filings.return_value = [
+        Mock(filing_date=date(year, 1, 1), accession_no=f'0000000123-{year % 100}-000001')
+        for year in (2022, 2023, 2024, 2025)
+    ]
+    summary = pipeline.RunSummary()
+    pipeline.process_company_filings(
+        'TEST', {'start_year': 2023, 'end_year': 2024}, r.db, r.model, summary
+    )
+    r.company.get_filings.assert_called_once_with(form='10-K', is_xbrl=True)
+    assert [doc['filing_date'] for doc in r.db['filings'].docs] == ['2023-01-01', '2024-01-01']
+    assert summary.missing_text == 2
+    assert not summary.failures

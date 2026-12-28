@@ -156,3 +156,53 @@ def test_missing_text_makes_no_new_downloads_incomplete(runtime, caplog):
     assert 'stale quarterly SEC indices' in caplog.text
     assert 'skip_present_indices to false' in caplog.text
     assert caplog.messages[-1] == 'Completed: 1 | Skipped: 0 | Incomplete (missing text): 1 | Failed: 0'
+
+
+def test_crawler_launch_error_stops_run(runtime, caplog):
+    runtime.run.side_effect = FileNotFoundError('missing crawler directory')
+    assert pipeline.main() == 1
+    assert 'Could not run edgar_crawler.py: missing crawler directory' in caplog.text
+    runtime.process.assert_not_called()
+    sys.modules['pymongo'].MongoClient.assert_not_called()
+
+
+def test_model_failure_closes_database(runtime, caplog):
+    runtime.run.side_effect = [result(NO_NEW), result(EXTRACTED)]
+    sys.modules['sentence_transformers'].SentenceTransformer.side_effect = RuntimeError('model unavailable')
+    assert pipeline.main() == 1
+    sys.modules['pymongo'].MongoClient.return_value.close.assert_called_once_with()
+    runtime.process.assert_not_called()
+    assert 'model unavailable' in caplog.text
+
+
+def test_unresolved_ticker_and_company_error_do_not_block_next_ticker(runtime, caplog):
+    config = pipeline.load_config()['edgar_crawler']
+    config['cik_tickers'] = ['UNKNOWN', 'BAD', 'GOOD']
+    runtime.run.side_effect = [result('Could not find CIK for "UNKNOWN"\n' + NO_NEW), result(EXTRACTED)]
+    company = sys.modules['edgar'].Company
+    company.side_effect = [RuntimeError('company unavailable'), company.return_value]
+    assert pipeline.main() == 1
+    assert [c.args[0] for c in company.call_args_list] == ['BAD', 'GOOD']
+    assert 'Failed UNKNOWN: Crawler could not resolve ticker to CIK' in caplog.text
+    assert 'Failed BAD: company unavailable' in caplog.text
+    assert caplog.messages[-1] == 'Completed: 2 | Skipped: 0 | Incomplete (missing text): 0 | Failed: 2'
+
+
+def test_ticker_reconciliation_requires_raw_file_and_filters_index(runtime, monkeypatch):
+    lookup = Mock(return_value=123)
+    monkeypatch.setitem(sys.modules, 'edgar.reference.tickers', SimpleNamespace(find_company_cik=lookup))
+    config = pipeline.load_config()['edgar_crawler']
+    config['cik_tickers'] = ['TEST']
+    root = runtime.cwd / 'edgar-crawler/datasets'
+    (root / 'indices').mkdir(parents=True)
+    (root / 'metadata.csv').write_text(
+        f'filename,complete_text_file_link\nmissing.htm,https://example.invalid/{FIRST}.txt\n')
+    (root / 'indices/2024_QTR1.tsv').write_text(
+        f'123|Test|10-K|2024-01-01|data/{FIRST}.txt|index.html\n'
+        f'123|Test|10-Q|2024-03-01|data/{SECOND}.txt|index.html\n'
+        f'456|Other|10-K|2024-02-01|data/{SECOND}.txt|index.html\n')
+    runtime.run.side_effect = [result('Downloaded 1 / 2 filings.'), result(EXTRACTED)]
+    assert pipeline.main() == 1
+    lookup.assert_called_once_with('TEST')
+    runtime.process.assert_called_once()
+    assert runtime.process.call_args.args[3] is runtime.filings[1]
