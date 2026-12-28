@@ -1,0 +1,13 @@
+edgar-crawler/
+
+.venv/
+
+.idea/
+
+.env
+
+__pycache__/
+
+edgar-crawler/config.json
+
+edgar-crawler/datasets/
