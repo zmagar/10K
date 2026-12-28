@@ -1,6 +1,11 @@
 # SEC 10-K pipeline
 
-This Python script downloads SEC annual reports, reads five financial figures from XBRL and stores the figures, filing text and embeddings in MongoDB.
+This Python script downloads SEC annual reports, reads five financial figures from XBRL and stores the figures, filing text and embeddings in MongoDB. The project began as volunteer work for an AI startup and was later reworked.
+
+## Problems found and fixed
+
+- The model cut off long sections at 256 tokens. The pipeline now splits them into overlapping chunks that fit the limit.
+- Matching by year could store text from the wrong filing. Matching by CIK and exact accession number fixed this and exposed an outdated SEC index file.
 
 ## Setup
 
@@ -31,36 +36,36 @@ The first run may download the embedding model. The final summary counts complet
 - edgar-crawler extracts business, risk factors and management discussion (Items 1, 1A and 7). The pipeline matches text by company ID (CIK) and exact SEC accession number.
 - edgartools reads company-wide revenue, net income and operating cash flow for the full fiscal year, plus assets and liabilities at year-end.
 - `all-MiniLM-L6-v2` embeds up to 254 content tokens per chunk, leaving room for two special tokens. Chunks target 32 tokens of overlap and prefer word boundaries.
-- Separate chunk documents keep years of vectors out of a single company document. Unique indexes prevent duplicate filings and chunks. The old `companies` collection stays untouched.
+- Separate chunk documents keep years of vectors out of a single company document. Unique indexes prevent duplicate filings and chunks.
 - A rerun retries interrupted filings and missing text. It skips completed filings unless the model name, chunk size, overlap or schema version changed.
 
 ## Example documents
 
-These fictional examples omit MongoDB IDs and shorten the vector. The CIK and accession link the two collections. Chunk numbering starts at zero in each section.
-
-**filings**
+**filings** — Apple’s 2024 10-K from `sec_filings_test`, with the MongoDB ID omitted.
 
 ```json
 {
-  "ticker": "EXAMPLE", "company_name": "Example Co.",
-  "cik": "0000000123", "accession": "0000000123-24-000001",
-  "filing_date": "2024-02-20", "status": "complete",
+  "ticker": "AAPL", "company_name": "Apple Inc.",
+  "cik": "0000320193", "accession": "0000320193-24-000123",
+  "filing_date": "2024-11-01", "status": "complete",
   "financial_data": {
-    "revenue": {"value": 1000000, "tag": "us-gaap:Revenues", "end_date": "2023-12-31"},
-    "net_income": null, "operating_cash_flow": null,
-    "total_assets": null, "total_liabilities": null
+    "revenue": {"value": 391035000000, "tag": "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax", "end_date": "2024-09-28"},
+    "net_income": {"value": 93736000000, "tag": "us-gaap:NetIncomeLoss", "end_date": "2024-09-28"},
+    "total_assets": {"value": 364980000000, "tag": "us-gaap:Assets", "end_date": "2024-09-28"},
+    "total_liabilities": {"value": 308030000000, "tag": "us-gaap:Liabilities", "end_date": "2024-09-28"},
+    "operating_cash_flow": {"value": 118254000000, "tag": "us-gaap:NetCashProvidedByUsedInOperatingActivities", "end_date": "2024-09-28"}
   },
-  "chunk_counts": {"item_1": 12, "item_1A": 8, "item_7": 1},
+  "chunk_counts": {"item_1": 13, "item_1A": 56, "item_7": 14},
   "model_name": "all-MiniLM-L6-v2", "chunk_size": 254,
   "overlap": 32, "schema_version": 3
 }
 ```
 
-**chunks**
+**chunks** — The text and shortened vector are made up. The CIK and accession link the chunk to the filing.
 
 ```json
 {
-  "cik": "0000000123", "accession": "0000000123-24-000001",
+  "cik": "0000320193", "accession": "0000320193-24-000123",
   "section": "item_7", "chunk_index": 0,
   "text": "See the annual report to shareholders.",
   "vector": [0.0214, -0.0381, 0.0162]
