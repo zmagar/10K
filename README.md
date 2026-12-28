@@ -41,7 +41,7 @@ The first run may download the embedding model. The final summary counts complet
 
 ## Example documents
 
-**filings** — Apple’s 2024 10-K from `sec_filings_test`, with the MongoDB ID omitted.
+**filings** — Apple’s 2024 10-K, with the MongoDB ID omitted.
 
 ```json
 {
@@ -61,13 +61,13 @@ The first run may download the embedding model. The final summary counts complet
 }
 ```
 
-**chunks** — The text and shortened vector are made up. The CIK and accession link the chunk to the filing.
+**chunks** — This example uses a fictional company, made-up text and a shortened sample vector.
 
 ```json
 {
-  "cik": "0000320193", "accession": "0000320193-24-000123",
+  "cik": "9999999999", "accession": "9999999999-24-000001",
   "section": "item_7", "chunk_index": 0,
-  "text": "See the annual report to shareholders.",
+  "text": "Operating expenses include salaries and rent.",
   "vector": [0.0214, -0.0381, 0.0162]
 }
 ```
@@ -80,6 +80,8 @@ The first run may download the embedding model. The final summary counts complet
 ```
 
 The pipeline tests use local fixtures and mocks. They need no SEC connection, running MongoDB server or model download.
+
+The pipeline was also run on 2024 filings from Apple, Microsoft, Costco, JPMorgan and Progressive.
 
 ## Limitations
 
