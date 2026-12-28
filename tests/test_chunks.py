@@ -108,7 +108,8 @@ def run_pipeline(monkeypatch, tmp_path):
     company.name = 'Example'
     company.get_filings.return_value = [filing]
     monkeypatch.setitem(sys.modules, 'edgar', SimpleNamespace(Company=lambda ticker: company))
-    monkeypatch.setattr(pipeline, 'extract_xbrl_data', lambda data: {'revenue': '100'})
+    monkeypatch.setattr(pipeline, 'load_xbrl_instance', lambda filing, cik: filing.xbrl())
+    monkeypatch.setattr(pipeline, 'extract_xbrl_data', lambda data, report_date: {})
     model = Mock(tokenizer=Tokenizer(), max_seq_length=256)
     model.encode.side_effect = lambda texts: [Mock(tolist=lambda: [0.25] * 384) for _ in texts]
     db = {'filings': Collection(), 'chunks': Collection()}
@@ -120,7 +121,7 @@ def run_pipeline(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize('field,old', [
-    ('model_name', 'previous'), ('chunk_size', 200), ('overlap', 10), ('schema_version', 0)
+    ('model_name', 'previous'), ('chunk_size', 200), ('overlap', 10), ('schema_version', 1)
 ])
 def test_skip_complete_and_reprocess_changed_settings(run_pipeline, field, old):
     r = run_pipeline
@@ -134,7 +135,7 @@ def test_skip_complete_and_reprocess_changed_settings(run_pipeline, field, old):
     assert filings[0]['model_name'] == 'all-MiniLM-L6-v2'
     assert filings[0]['chunk_size'] == 254
     assert filings[0]['overlap'] == 32
-    assert filings[0]['schema_version'] == 1
+    assert filings[0]['schema_version'] == 2
     assert all(d['cik'] == '0000000123' and d['accession'] == r.filing.accession_no
                for d in filings + chunks)
     assert [d['chunk_index'] for d in chunks] == [0, 1, 0]

@@ -3,7 +3,8 @@ import logging
 import os
 import subprocess
 import sys
-from datetime import datetime
+from datetime import date, datetime
+from decimal import Decimal, DecimalException
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -11,7 +12,7 @@ logger = logging.getLogger(__name__)
 MODEL_NAME = 'all-MiniLM-L6-v2'
 CHUNK_SIZE = 254
 OVERLAP = 32
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SECTIONS = ('item_1', 'item_1A', 'item_7')
 BSON_LIMIT = 16 * 1024 * 1024
 
@@ -36,22 +37,109 @@ def download_filings():
         os.chdir(current_dir)
 
 
-def extract_xbrl_data(xbrl_data):
-    concepts = {
-        'revenue': ['us-gaap:Revenues', 'us-gaap:SalesRevenueNet'],
-        'net_income': ['us-gaap:NetIncomeLoss', 'us-gaap:ProfitLoss'],
-        'total_assets': ['us-gaap:Assets'],
-        'total_liabilities': ['us-gaap:Liabilities'],
-        'operating_cash_flow': ['us-gaap:NetCashProvidedByUsedInOperatingActivities']
-    }
+CONCEPTS = {
+    'revenue': (
+        'us-gaap:Revenues',
+        'us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax',
+        'us-gaap:SalesRevenueNet',
+    ),
+    'net_income': ('us-gaap:NetIncomeLoss', 'us-gaap:ProfitLoss'),
+    'total_assets': ('us-gaap:Assets',),
+    'total_liabilities': ('us-gaap:Liabilities',),
+    'operating_cash_flow': ('us-gaap:NetCashProvidedByUsedInOperatingActivities',),
+}
+
+
+def load_xbrl_instance(filing, cik):
+    from edgar.xbrl import XBRLInstance
+
+    class CompanyInstance(XBRLInstance):
+        def parse_contexts(self, soup):
+            # 2.32.0 records explicitMember only. Exclude typed dimensions and
+            # other segment/scenario disclosures before that information is lost.
+            super().parse_contexts(soup)
+            for context in soup.find_all('context'):
+                key = context.get('id')
+                entity = self.contexts[key]['entity_id'] or ''
+                if entity.strip().zfill(10) != cik or context.find(['segment', 'scenario']):
+                    del self.contexts[key]
+
+        def parse_facts(self, soup):
+            super().parse_facts(soup)
+            # The parser retains facts with unknown contexts. Drop them before DEI lookup.
+            self.facts = self.facts[self.facts['context_id'].isin(self.contexts)]
+
+    # Use the same instance attachment types as edgartools' XBRLAttachments.
+    for attachment in reversed(filing.attachments.data_files or []):
+        if attachment.document_type in ('XML', 'EX-101.INS'):
+            return CompanyInstance.parse(attachment.download())
+    return None
+
+
+def is_full_year(start, end):
+    try:
+        days = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
+    except (TypeError, ValueError):
+        return False
+    # Calendar years and 52/53-week fiscal years.
+    return days in (364, 365, 366, 371)
+
+
+def numeric_value(raw):
+    from bson.decimal128 import Decimal128
+
+    try:
+        number = Decimal(str(raw))
+        if not number.is_finite():
+            return None
+        if number == number.to_integral_value() and -(2**63) <= number < 2**63:
+            return int(number)
+        return Decimal128(number)
+    except (DecimalException, ValueError):
+        return None
+
+
+def extract_xbrl_data(instance, report_date=None):
+    period = instance.dei_facts.get('dei:DocumentPeriodEndDate', {}) if instance is not None else {}
+    end = period.get('value') or report_date
+    try:
+        end = date.fromisoformat(str(end)).isoformat()
+    except ValueError:
+        end = None
+    if report_date and str(report_date) != end:
+        logger.warning("Conflicting fiscal year ends %s and %s", end, report_date)
+        end = None
+    start = period.get('start_date')
+    if period.get('end_date') != end or not is_full_year(start, end):
+        start = None
 
     extracted = {}
-    for key, tags in concepts.items():
+    for key, tags in CONCEPTS.items():
+        balance = key in ('total_assets', 'total_liabilities')
+        extracted[key] = None
         for tag in tags:
-            facts = xbrl_data.instance.query_facts(concept=tag)
-            if not facts.empty:
-                extracted[key] = str(facts.sort_values('end_date', ascending=False).iloc[0]['value'])
+            if not end or instance is None:
                 break
+            facts = instance.query_facts(concept=tag)
+            candidates = []
+            for fact in facts.itertuples(index=False):
+                if fact.dimensions != {} or fact.end_date != end:
+                    continue
+                # 2.32.0 can label instant contexts as period_type='duration'.
+                if balance:
+                    if fact.start_date is not None:
+                        continue
+                elif not is_full_year(fact.start_date, end) or (start and fact.start_date != start):
+                    continue
+                value = numeric_value(fact.value)
+                if value is not None:
+                    candidates.append((fact.start_date, value))
+            if candidates:
+                if all(candidate == candidates[0] for candidate in candidates):
+                    extracted[key] = {'value': candidates[0][1], 'tag': tag, 'end_date': end}
+                break
+        if extracted[key] is None:
+            logger.warning("No unambiguous company-wide %s for fiscal year ending %s", key, end)
     return extracted
 
 
@@ -160,15 +248,12 @@ def process_filing(db, ticker, company, filing, model, settings):
     if filings.find_one({**key, **settings, 'status': 'complete'}):
         return
 
-    xbrl_data = filing.xbrl()
-    if not xbrl_data:
-        logger.warning(f"No XBRL data available for {company.name} filing from {filing.filing_date}")
-        return
+    instance = load_xbrl_instance(filing, cik)
 
     document = {
         **key, **settings, 'ticker': ticker, 'company_name': company.name,
         'filing_date': filing.filing_date.isoformat(),
-        'financial_data': extract_xbrl_data(xbrl_data),
+        'financial_data': extract_xbrl_data(instance, filing.report_date),
         'status': 'processing',
     }
     checked_upsert(filings, key, document)
