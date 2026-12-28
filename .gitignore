@@ -11,3 +11,4 @@ __pycache__/
 edgar-crawler/config.json
 
 edgar-crawler/datasets/
+edgar-crawler/
