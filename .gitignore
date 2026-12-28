@@ -12,3 +12,5 @@ edgar-crawler/config.json
 
 edgar-crawler/datasets/
 edgar-crawler/
+.venv-old/
+old-requirements.txt

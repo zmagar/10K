@@ -50,10 +50,10 @@ def test_main_initializes_runtime(monkeypatch, tmp_path, settings, uri, database
     client = mongo.MongoClient.return_value
     client.__getitem__.assert_called_once_with(database)
     db = client.__getitem__.return_value
-    db.__getitem__.assert_called_once_with('companies')
+    assert {c.args[0] for c in db.__getitem__.call_args_list} == {'filings', 'chunks'}
     transformers.SentenceTransformer.assert_called_once_with('all-MiniLM-L6-v2')
     download.assert_called_once_with()
     process.assert_called_once_with(
-        'TEST', crawler, db.__getitem__.return_value, transformers.SentenceTransformer.return_value
+        'TEST', crawler, db, transformers.SentenceTransformer.return_value
     )
     client.close.assert_called_once_with()
