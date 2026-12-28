@@ -1,9 +1,10 @@
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
-from datetime import date, datetime
+from datetime import date
 from decimal import Decimal, DecimalException
 from pathlib import Path
 
@@ -12,7 +13,7 @@ logger = logging.getLogger(__name__)
 MODEL_NAME = 'all-MiniLM-L6-v2'
 CHUNK_SIZE = 254
 OVERLAP = 32
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 SECTIONS = ('item_1', 'item_1A', 'item_7')
 BSON_LIMIT = 16 * 1024 * 1024
 
@@ -143,15 +144,32 @@ def extract_xbrl_data(instance, report_date=None):
     return extracted
 
 
-def read_sections(cik, filing_date):
+def extract_identity(path):
+    match = re.fullmatch(r'([0-9]{1,10})_10K_[0-9]{4}_([0-9]{10}-[0-9]{2}-[0-9]{6})', path.stem)
+    if match:
+        return match[1].zfill(10), match[2]
+
+
+def read_sections(cik, accession):
     folder = Path('edgar-crawler/datasets/EXTRACTED_FILINGS')
-    files = folder.glob(f"{int(cik)}_10K_*.json")
-    for path in sorted(files, key=lambda p: p.name.split('_')[2], reverse=True):
-        file_date = datetime.strptime(path.name.split('_')[2], '%Y')
-        if file_date.year <= filing_date.year:
-            with path.open(encoding='utf-8') as f:
-                data = json.load(f)
-            return {section: data.get(section) or '' for section in SECTIONS}
+    identity = (cik, accession)
+    for path in folder.glob('*.json'):
+        if extract_identity(path) != identity:
+            continue
+        with path.open(encoding='utf-8') as f:
+            data = json.load(f)
+
+        # The crawler keeps the original source filename and SEC links in the JSON.
+        # Reject conflicts even if the extract itself was renamed to look correct.
+        if str(data.get('cik', cik)).zfill(10) != cik or data.get('filing_type', '10-K') != '10-K':
+            continue
+        if data.get('filename') and extract_identity(Path(data['filename'])) != identity:
+            continue
+        links = ('complete_text_filing_link', 'filing_html_index', 'htm_filing_link')
+        accession_pattern = rf"(?<![0-9])({accession}|{accession.replace('-', '')})(?![0-9])"
+        if any(data.get(k) and not re.search(accession_pattern, data[k]) for k in links):
+            continue
+        return {section: data.get(section) or '' for section in SECTIONS}
     return {}
 
 
@@ -257,14 +275,14 @@ def process_filing(db, ticker, company, filing, model, settings):
         'status': 'processing',
     }
     checked_upsert(filings, key, document)
-    sections = read_sections(key['cik'], filing.filing_date)
+    sections = read_sections(cik, filing.accession_no)
     counts = store_chunks(db['chunks'], key, sections, model, settings)
     document['chunk_counts'] = counts
     if any(counts.values()):
         document['status'] = 'complete'
     else:
         document['status'] = 'missing_text'
-        logger.warning("No usable extracted text for %s", key)
+        logger.warning("No usable extracted text for %s accession %s", ticker, filing.accession_no)
     checked_upsert(filings, key, document)
 
 

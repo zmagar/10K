@@ -117,11 +117,11 @@ def run_pipeline(monkeypatch, tmp_path):
     def run():
         pipeline.process_company_filings('TEST', {'start_year': 2024, 'end_year': 2024}, db, model)
 
-    return SimpleNamespace(run=run, db=db, path=path, filing=filing, model=model)
+    return SimpleNamespace(run=run, db=db, path=path, filing=filing, model=model, company=company)
 
 
 @pytest.mark.parametrize('field,old', [
-    ('model_name', 'previous'), ('chunk_size', 200), ('overlap', 10), ('schema_version', 1)
+    ('model_name', 'previous'), ('chunk_size', 200), ('overlap', 10), ('schema_version', 2)
 ])
 def test_skip_complete_and_reprocess_changed_settings(run_pipeline, field, old):
     r = run_pipeline
@@ -135,7 +135,7 @@ def test_skip_complete_and_reprocess_changed_settings(run_pipeline, field, old):
     assert filings[0]['model_name'] == 'all-MiniLM-L6-v2'
     assert filings[0]['chunk_size'] == 254
     assert filings[0]['overlap'] == 32
-    assert filings[0]['schema_version'] == 2
+    assert filings[0]['schema_version'] == 3
     assert all(d['cik'] == '0000000123' and d['accession'] == r.filing.accession_no
                for d in filings + chunks)
     assert [d['chunk_index'] for d in chunks] == [0, 1, 0]
@@ -223,3 +223,76 @@ def test_special_tokens_reduce_content_budget(run_pipeline):
     r.run()
     assert r.db['filings'].docs[0]['chunk_size'] == 126
     assert len(r.db['chunks'].docs) == 2
+
+
+def test_exact_accession_ignores_report_year_and_accession_prefix(run_pipeline):
+    r = run_pipeline
+    # An agent's accession prefix can differ from the registrant's CIK.
+    r.filing.accession_no = '0001193125-24-000042'
+    path = r.path.with_name('123_10K_2023_0001193125-24-000042.json')
+    path.write_text(json.dumps({
+        'cik': '123', 'filing_type': '10-K', 'filename': path.with_suffix('.htm').name,
+        'complete_text_filing_link': 'https://example.invalid/123/0001193125-24-000042.txt',
+        'htm_filing_link': 'https://example.invalid/123/000119312524000042/report.htm',
+        'item_1': 'exact',
+    }))
+    r.run()
+    assert r.db['chunks'].docs[0]['text'] == 'exact'
+
+
+def test_same_company_same_year_uses_distinct_accessions(run_pipeline):
+    r = run_pipeline
+    second = Mock(filing_date=r.filing.filing_date, accession_no='0000000123-24-000002')
+    r.company.get_filings.return_value = [r.filing, second]
+    r.path.write_text(json.dumps({'item_1': 'first'}))
+    r.path.with_name(f'123_10K_2024_{second.accession_no}.json').write_text(
+        json.dumps({'item_1': 'second'}))
+    r.run()
+    assert {d['accession']: d['text'] for d in r.db['chunks'].docs} == {
+        r.filing.accession_no: 'first', second.accession_no: 'second'
+    }
+
+
+def test_no_exact_match_logs_and_continues(run_pipeline, caplog):
+    r = run_pipeline
+    second = Mock(filing_date=r.filing.filing_date, accession_no='0000000123-24-000002')
+    r.company.get_filings.return_value = [r.filing, second]
+    for filename in ('123_10K_2023_0000000123-23-000001.json',
+                     '456_10K_2024_0000000123-24-000001.json',
+                     '123_10K_2024_0000000123-24-0000019.json'):
+        r.path.with_name(filename).write_text(json.dumps({'item_1': 'wrong'}))
+    r.path.with_name(f'123_10K_2024_{second.accession_no}.json').write_text(
+        json.dumps({'item_1': 'second'}))
+    r.run()
+    assert [d['status'] for d in r.db['filings'].docs] == ['missing_text', 'complete']
+    assert 'TEST' in caplog.text and r.filing.accession_no in caplog.text
+    assert [d['text'] for d in r.db['chunks'].docs] == ['second']
+
+
+@pytest.mark.parametrize('metadata', [
+    {'cik': '456'},
+    {'filename': '123_10K_2024_0000000123-24-000002.htm'},
+    {'complete_text_filing_link': 'https://example.invalid/123/0000000123-24-000002.txt'},
+])
+def test_conflicting_metadata_rejects_matching_filename(run_pipeline, metadata):
+    r = run_pipeline
+    r.path.write_text(json.dumps({**metadata, 'item_1': 'wrong'}))
+    r.run()
+    assert r.db['filings'].docs[0]['status'] == 'missing_text'
+    assert not r.db['chunks'].docs
+
+
+def test_schema_upgrade_removes_disappearing_section_then_missing_file(run_pipeline):
+    r = run_pipeline
+    r.path.write_text(json.dumps({'item_1': 'business', 'item_7': 'sales'}))
+    r.run()
+    r.db['filings'].docs[0]['schema_version'] = 2
+    r.path.write_text(json.dumps({'item_1': 'business'}))
+    r.run()
+    assert [d['section'] for d in r.db['chunks'].docs] == ['item_1']
+    assert r.db['filings'].docs[0]['chunk_counts']['item_7'] == 0
+    r.db['filings'].docs[0]['schema_version'] = 2
+    r.path.rename(r.path.with_name('123_10K_2023_0000000123-23-000001.json'))
+    r.run()
+    assert not r.db['chunks'].docs
+    assert r.db['filings'].docs[0]['status'] == 'missing_text'
