@@ -1,7 +1,7 @@
 import importlib
 import json
 import sys
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import ANY, MagicMock, Mock, patch
 
 import pytest
 
@@ -52,8 +52,8 @@ def test_main_initializes_runtime(monkeypatch, tmp_path, settings, uri, database
     db = client.__getitem__.return_value
     assert {c.args[0] for c in db.__getitem__.call_args_list} == {'filings', 'chunks'}
     transformers.SentenceTransformer.assert_called_once_with('all-MiniLM-L6-v2')
-    download.assert_called_once_with()
+    download.assert_called_once_with(crawler, ANY)
     process.assert_called_once_with(
-        'TEST', crawler, db, transformers.SentenceTransformer.return_value
+        'TEST', crawler, db, transformers.SentenceTransformer.return_value, ANY
     )
     client.close.assert_called_once_with()

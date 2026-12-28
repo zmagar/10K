@@ -1,9 +1,11 @@
+import csv
 import json
 import logging
 import os
 import re
 import subprocess
 import sys
+from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal, DecimalException
 from pathlib import Path
@@ -23,19 +25,141 @@ def load_config():
         return json.load(f)
 
 
-def download_filings():
-    logger.info("Starting to download filings...")
-    current_dir = os.getcwd()
-    edgar_crawler_dir = os.path.join(current_dir, 'edgar-crawler')
-    os.chdir(edgar_crawler_dir)
+@dataclass
+class RunSummary:
+    completed: int = 0
+    skipped: int = 0
+    missing_text: int = 0
+    failures: dict[str, str] = field(default_factory=dict)
+    verified_downloads: set[str] | None = None
+    unidentified: int = 0
+
+    def report(self):
+        for identifier, reason in self.failures.items():
+            logger.error("Failed %s: %s", identifier, reason)
+        if self.unidentified:
+            logger.error("Crawler reported %d additional failed downloads without identifiable accessions",
+                         self.unidentified)
+        if self.missing_text:
+            logger.warning(
+                "Missing text may be caused by stale quarterly SEC indices. "
+                "Set edgar_crawler.skip_present_indices to false and rerun to refresh them."
+            )
+        logger.info("Completed: %d | Skipped: %d | Incomplete (missing text): %d | Failed: %d",
+                    self.completed, self.skipped, self.missing_text, len(self.failures) + self.unidentified)
+        return int(bool(self.missing_text or self.failures or self.unidentified))
+
+
+def run_script(script):
+    logger.info("Running %s", script)
+    # Decline the crawler's interactive index retry prompt on unattended runs.
     try:
-        subprocess.run([sys.executable, 'edgar_crawler.py'], check=True)
-        subprocess.run([sys.executable, 'extract_items.py'], check=True)
-        logger.info("Finished downloading and extracting filings.")
-    except Exception as e:
-        logger.error(f"Error in downloading process: {str(e)}")
-    finally:
-        os.chdir(current_dir)
+        result = subprocess.run([sys.executable, script], cwd='edgar-crawler',
+                                input='n\n', text=True, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT)
+    except OSError as exc:
+        raise RuntimeError(f"Could not run {script}: {exc}") from exc
+    output = result.stdout or ''
+    if result.returncode:
+        detail = output.strip().splitlines()[-1] if output.strip() else 'no error details'
+        raise RuntimeError(f"{script} exited with status {result.returncode}: {detail}")
+    return output
+
+
+def verified_downloads(config):
+    root = Path('edgar-crawler/datasets')
+    downloaded = set()
+    metadata = root / config['filings_metadata_file']
+    if metadata.exists():
+        with metadata.open(encoding='utf-8', newline='') as f:
+            for row in csv.DictReader(f):
+                if row['filename'] and (root / config['raw_filings_folder'] / row['filename']).is_file():
+                    downloaded.add(Path(row['complete_text_file_link']).stem)
+
+    return downloaded
+
+
+def missing_downloads(config, downloaded):
+    """Resolve silent crawl() failures using the same index rows as the crawler."""
+    root = Path('edgar-crawler/datasets')
+    ciks = set()
+    for ticker in config['cik_tickers']:
+        if str(ticker).isdigit():
+            cik = ticker
+        else:
+            from edgar.reference.tickers import find_company_cik
+            cik = find_company_cik(ticker)
+        if cik is not None:
+            ciks.add(str(int(cik)))
+
+    for year in range(config['start_year'], config['end_year'] + 1):
+        for quarter in config['quarters']:
+            path = root / config['indices_folder'] / f'{year}_QTR{quarter}.tsv'
+            if not path.is_file():
+                continue
+            with path.open(encoding='utf-8') as f:
+                for line in f:
+                    fields = line.split('|')
+                    if len(fields) < 5 or fields[0] not in ciks or fields[2] not in config['filing_types']:
+                        continue
+                    accession = Path(fields[4]).stem
+                    if accession not in downloaded:
+                        yield accession
+
+
+def download_filings(config, summary):
+    output = run_script('edgar_crawler.py')
+    if 'Could not download the following indices' in output:
+        raise RuntimeError("edgar_crawler.py failed to download SEC indices")
+    for ticker in re.findall(r'Could not find CIK for "([^"]+)"', output):
+        summary.failures[ticker] = 'Crawler could not resolve ticker to CIK'
+
+    partial = re.search(r'Downloaded (\d+) / (\d+) filings', output)
+    if partial:
+        successes, total = map(int, partial.groups())
+        failed = {}
+        for line in output.splitlines():
+            if not any(marker in line for marker in (
+                'Retries exceeded', 'failed due to network-related error', 'Can not crawl'
+            )):
+                continue
+            match = re.search(r'([0-9]{10})-?([0-9]{2})-?([0-9]{6})(?![0-9])', line)
+            if match:
+                failed['-'.join(match.groups())] = line.strip()
+        if len(failed) < total - successes:
+            downloaded = verified_downloads(config)
+            for accession in missing_downloads(config, downloaded):
+                failed.setdefault(accession, 'Download missing from crawler metadata or raw files')
+            # If index evidence is incomplete, only process confirmed downloads.
+            summary.unidentified = max(0, total - successes - len(failed))
+            if summary.unidentified:
+                summary.verified_downloads = downloaded
+        summary.failures.update(failed)
+        if not successes:
+            logger.error("edgar_crawler.py failed to download all %d requested filings", total)
+            return False
+    elif ('Filings metadata exported to' not in output
+          and 'There are no more filings to download' not in output):
+        detail = output.strip().splitlines()[-1] if output.strip() else 'no output'
+        raise RuntimeError(f"edgar_crawler.py did not finish downloading: {detail}")
+
+    output = run_script('extract_items.py')
+    processed = re.search(r'(\d+) files were processed', output)
+    if not processed or 'Item extraction is completed successfully' not in output:
+        detail = output.strip().splitlines()[-1] if output.strip() else 'no output'
+        raise RuntimeError(f"extract_items.py did not finish extraction: {detail}")
+
+    failures = re.findall(r'Could not extract any item for ([^\r\n]+)', output)
+    for filename in failures:
+        identity = extract_identity(Path(filename.strip()))
+        if not identity:
+            raise RuntimeError(f"Cannot identify failed extraction for {filename}")
+        summary.failures[identity[1]] = 'Could not extract any item'
+    # The extractor counts attempts, including failures, but excludes existing files.
+    if failures and len(failures) >= int(processed[1]):
+        logger.error("extract_items.py failed for all %d attempted filings", len(failures))
+        return False
+    return True
 
 
 CONCEPTS = {
@@ -264,7 +388,7 @@ def process_filing(db, ticker, company, filing, model, settings):
     key = {'cik': cik, 'accession': filing.accession_no}
     filings = db['filings']
     if filings.find_one({**key, **settings, 'status': 'complete'}):
-        return
+        return 'skipped'
 
     instance = load_xbrl_instance(filing, cik)
 
@@ -277,6 +401,12 @@ def process_filing(db, ticker, company, filing, model, settings):
     checked_upsert(filings, key, document)
     sections = read_sections(cik, filing.accession_no)
     counts = store_chunks(db['chunks'], key, sections, model, settings)
+    for section, count in counts.items():
+        if count == 1:
+            logger.warning(
+                "%s accession %s %s has only one chunk and may refer to another document",
+                ticker, filing.accession_no, section,
+            )
     document['chunk_counts'] = counts
     if any(counts.values()):
         document['status'] = 'complete'
@@ -284,9 +414,10 @@ def process_filing(db, ticker, company, filing, model, settings):
         document['status'] = 'missing_text'
         logger.warning("No usable extracted text for %s accession %s", ticker, filing.accession_no)
     checked_upsert(filings, key, document)
+    return document['status']
 
 
-def process_company_filings(ticker, crawler_config, db, model):
+def process_company_filings(ticker, crawler_config, db, model, summary):
     from edgar import Company
 
     logger.info(f"Processing filings for {ticker}")
@@ -300,7 +431,22 @@ def process_company_filings(ticker, crawler_config, db, model):
     }
     for filing in company.get_filings(form='10-K', is_xbrl=True):
         if crawler_config['start_year'] <= filing.filing_date.year <= crawler_config['end_year']:
-            process_filing(db, ticker, company, filing, model, settings)
+            if filing.accession_no in summary.failures:
+                continue
+            if summary.verified_downloads is not None and filing.accession_no not in summary.verified_downloads:
+                logger.warning("Ignoring unverified download for %s %s", ticker, filing.accession_no)
+                continue
+            try:
+                status = process_filing(db, ticker, company, filing, model, settings)
+            except Exception as exc:
+                summary.failures[filing.accession_no] = f"{ticker}: {exc}"
+                continue
+            if status == 'complete':
+                summary.completed += 1
+            elif status == 'skipped':
+                summary.skipped += 1
+            else:
+                summary.missing_text += 1
 
 
 def main():
@@ -313,22 +459,30 @@ def main():
     crawler_config = config['edgar_crawler']
     set_identity(crawler_config['user_agent'])
 
-    mongodb = config.get('mongodb', {})
-    client = MongoClient(mongodb.get('uri', 'mongodb://localhost:27017/'))
+    summary = RunSummary()
     try:
-        db = client[mongodb.get('database', 'sec_filings_db')]
-        ensure_indexes(db)
-        model = SentenceTransformer(MODEL_NAME)
+        if not download_filings(crawler_config, summary):
+            return summary.report()
 
-        download_filings()
-        for ticker in crawler_config['cik_tickers']:
-            try:
-                process_company_filings(ticker, crawler_config, db, model)
-            except Exception as e:
-                logger.error(f"Error processing {ticker}: {str(e)}")
-    finally:
-        client.close()
+        mongodb = config.get('mongodb', {})
+        client = MongoClient(mongodb.get('uri', 'mongodb://localhost:27017/'))
+        try:
+            db = client[mongodb.get('database', 'sec_filings_db')]
+            ensure_indexes(db)
+            model = SentenceTransformer(MODEL_NAME)
+            for ticker in crawler_config['cik_tickers']:
+                if ticker in summary.failures:
+                    continue
+                try:
+                    process_company_filings(ticker, crawler_config, db, model, summary)
+                except Exception as exc:
+                    summary.failures[ticker] = str(exc)
+        finally:
+            client.close()
+    except Exception as exc:
+        summary.failures['pipeline'] = str(exc)
+    return summary.report()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

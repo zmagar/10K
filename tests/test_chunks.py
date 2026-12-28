@@ -115,7 +115,9 @@ def run_pipeline(monkeypatch, tmp_path):
     db = {'filings': Collection(), 'chunks': Collection()}
 
     def run():
-        pipeline.process_company_filings('TEST', {'start_year': 2024, 'end_year': 2024}, db, model)
+        summary = pipeline.RunSummary()
+        pipeline.process_company_filings('TEST', {'start_year': 2024, 'end_year': 2024}, db, model, summary)
+        return summary
 
     return SimpleNamespace(run=run, db=db, path=path, filing=filing, model=model, company=company)
 
@@ -177,8 +179,7 @@ def test_interrupted_write_retries_and_removes_only_stale_chunks(run_pipeline):
         replace(key, doc, upsert)
 
     chunks.replace_one = interrupt
-    with pytest.raises(RuntimeError, match='interrupted'):
-        r.run()
+    assert 'interrupted' in r.run().failures[r.filing.accession_no]
     assert len(chunks.docs) == 1
     assert r.db['filings'].docs[0]['status'] == 'processing'
     chunks.replace_one = replace
@@ -199,8 +200,7 @@ def test_count_mismatch_prevents_completion(run_pipeline):
     r = run_pipeline
     r.path.write_text(json.dumps({'item_1': 'business'}))
     r.db['chunks'].count_documents = Mock(return_value=0)
-    with pytest.raises(RuntimeError, match='count'):
-        r.run()
+    assert 'count' in r.run().failures[r.filing.accession_no]
     assert r.db['filings'].docs[0]['status'] == 'processing'
 
 
@@ -296,3 +296,16 @@ def test_schema_upgrade_removes_disappearing_section_then_missing_file(run_pipel
     r.run()
     assert not r.db['chunks'].docs
     assert r.db['filings'].docs[0]['status'] == 'missing_text'
+
+
+def test_single_chunk_warns_only_for_short_section_and_stays_complete(run_pipeline, caplog):
+    r = run_pipeline
+    r.path.write_text(json.dumps({'item_1': 'word ' * 300, 'item_7': 'See annual report.'}))
+    summary = r.run()
+    assert summary.completed == 1
+    assert summary.report() == 0
+    assert r.db['filings'].docs[0]['status'] == 'complete'
+    warnings = [record.message for record in caplog.records if record.levelname == 'WARNING']
+    assert warnings == [
+        f'TEST accession {r.filing.accession_no} item_7 has only one chunk and may refer to another document'
+    ]
